@@ -1,0 +1,148 @@
+#include <iostream>
+#include <vector>
+#include <chrono>
+#include <string>
+
+// OpenSSL 標頭檔
+#include <openssl/evp.h>
+#include <openssl/rsa.h>
+#include <openssl/pem.h>
+#include <openssl/err.h>
+
+// --- 測試參數 ---
+const int KEY_SIZE = 4096; // 真實世界的金鑰長度
+const std::string MESSAGE_STR = "A secret message for benchmarking."; // 要加密的訊息
+const int KEYGEN_RUNS = 10;
+const int ENCRYPT_RUNS = 1000;
+const int DECRYPT_RUNS = 1000;
+
+// 輔助函式：列印 OpenSSL 錯誤
+void handleErrors() {
+    ERR_print_errors_fp(stderr);
+    abort();
+}
+
+// 輔助函式：生成 RSA 金鑰對
+EVP_PKEY* generate_rsa_key() {
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, NULL);
+    if (!ctx) handleErrors();
+    if (EVP_PKEY_keygen_init(ctx) <= 0) handleErrors();
+    if (EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, KEY_SIZE) <= 0) handleErrors();
+
+    EVP_PKEY* pkey = NULL;
+    if (EVP_PKEY_keygen(ctx, &pkey) <= 0) handleErrors();
+
+    EVP_PKEY_CTX_free(ctx);
+    return pkey;
+}
+
+// 輔助函式：使用公鑰加密
+std::vector<unsigned char> rsa_encrypt(EVP_PKEY* pkey, const std::vector<unsigned char>& message) {
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new(pkey, NULL);
+    if (!ctx) handleErrors();
+    if (EVP_PKEY_encrypt_init(ctx) <= 0) handleErrors();
+
+    // 設定 OAEP 填充，與 Python 腳本一致
+    if (EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_OAEP_PADDING) <= 0) handleErrors();
+    if (EVP_PKEY_CTX_set_rsa_oaep_md(ctx, EVP_sha256()) <= 0) handleErrors();
+    if (EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, EVP_sha256()) <= 0) handleErrors();
+
+    size_t ciphertext_len;
+    if (EVP_PKEY_encrypt(ctx, NULL, &ciphertext_len, message.data(), message.size()) <= 0) handleErrors();
+
+    std::vector<unsigned char> ciphertext(ciphertext_len);
+    if (EVP_PKEY_encrypt(ctx, ciphertext.data(), &ciphertext_len, message.data(), message.size()) <= 0) handleErrors();
+
+    EVP_PKEY_CTX_free(ctx);
+    ciphertext.resize(ciphertext_len); // 調整大小到實際長度
+    return ciphertext;
+}
+
+// 輔助函式：使用私鑰解密
+std::vector<unsigned char> rsa_decrypt(EVP_PKEY* pkey, const std::vector<unsigned char>& ciphertext) {
+    EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new(pkey, NULL);
+    if (!ctx) handleErrors();
+    if (EVP_PKEY_decrypt_init(ctx) <= 0) handleErrors();
+
+    // 設定 OAEP 填充，與加密時一致
+    if (EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_OAEP_PADDING) <= 0) handleErrors();
+    if (EVP_PKEY_CTX_set_rsa_oaep_md(ctx, EVP_sha256()) <= 0) handleErrors();
+    if (EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, EVP_sha256()) <= 0) handleErrors();
+
+    size_t plaintext_len;
+    if (EVP_PKEY_decrypt(ctx, NULL, &plaintext_len, ciphertext.data(), ciphertext.size()) <= 0) handleErrors();
+
+    std::vector<unsigned char> plaintext(plaintext_len);
+    if (EVP_PKEY_decrypt(ctx, plaintext.data(), &plaintext_len, ciphertext.data(), ciphertext.size()) <= 0) handleErrors();
+
+    EVP_PKEY_CTX_free(ctx);
+    plaintext.resize(plaintext_len); // 調整大小到實際長度
+    return plaintext;
+}
+
+
+int main() {
+    // 將訊息轉換為 unsigned char vector
+    std::vector<unsigned char> message(MESSAGE_STR.begin(), MESSAGE_STR.end());
+
+    std::cout << "--- RSA-" << KEY_SIZE << " 基準測試 ---" << std::endl;
+    std::cout << std::fixed; // 固定小數點輸出
+    std::cout.precision(4); // 設定精度
+
+    // --- 1. 測量「金鑰生成」時間 ---
+    auto start = std::chrono::high_resolution_clock::now();
+    for (int i = 0; i < KEYGEN_RUNS; ++i) {
+        EVP_PKEY* pkey = generate_rsa_key();
+        EVP_PKEY_free(pkey); // 釋放金鑰
+    }
+    auto end = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double> keygen_duration = end - start;
+
+    std::cout << "金鑰生成 (執行 " << KEYGEN_RUNS << " 次的總時間): " << keygen_duration.count() << " 秒" << std::endl;
+    std::cout << "金鑰生成 (平均每次時間): " << (keygen_duration.count() / KEYGEN_RUNS) * 1000.0 << " 毫秒" << std::endl;
+    std::cout << std::string(30, '-') << std::endl;
+
+    // --- 2. 測量「加密」時間 ---
+    EVP_PKEY* encrypt_pkey = generate_rsa_key(); // 在迴圈外生成金鑰
+    start = std::chrono::high_resolution_clock::now();
+    std::vector<unsigned char> ciphertext; // 用來儲存最後一次的結果
+    for (int i = 0; i < ENCRYPT_RUNS; ++i) {
+        ciphertext = rsa_encrypt(encrypt_pkey, message);
+    }
+    end = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double> encrypt_duration = end - start;
+    EVP_PKEY_free(encrypt_pkey); // 釋放金鑰
+
+    std::cout << "加密 (執行 " << ENCRYPT_RUNS << " 次的總時間): " << encrypt_duration.count() << " 秒" << std::endl;
+    std::cout << "加密 (平均每次時間): " << (encrypt_duration.count() / ENCRYPT_RUNS) * 1000.0 << " 毫秒" << std::endl;
+    std::cout << std::string(30, '-') << std::endl;
+
+
+    // --- 3. 測量「解密」時間 ---
+    EVP_PKEY* decrypt_pkey = generate_rsa_key(); // 生成金鑰
+    std::vector<unsigned char> pre_encrypted_ciphertext = rsa_encrypt(decrypt_pkey, message); // 預先加密訊息
+
+    start = std::chrono::high_resolution_clock::now();
+    std::vector<unsigned char> decrypted_message; // 用來儲存最後一次的結果
+    for (int i = 0; i < DECRYPT_RUNS; ++i) {
+        decrypted_message = rsa_decrypt(decrypt_pkey, pre_encrypted_ciphertext);
+    }
+    end = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double> decrypt_duration = end - start;
+    EVP_PKEY_free(decrypt_pkey); // 釋放金鑰
+
+    std::cout << "解密 (執行 " << DECRYPT_RUNS << " 次的總時間): " << decrypt_duration.count() << " 秒" << std::endl;
+    std::cout << "解密 (平均每次時間): " << (decrypt_duration.count() / DECRYPT_RUNS) * 1000.0 << " 毫秒" << std::endl;
+    std::cout << std::string(30, '-') << std::endl;
+
+    // (可選) 驗證解密是否正確
+    if (std::string(decrypted_message.begin(), decrypted_message.end()) == MESSAGE_STR) {
+        std::cout << "驗證：解密後的訊息與原始訊息相符。" << std::endl;
+    } else {
+        std::cout << "錯誤：解密後的訊息不符！" << std::endl;
+    }
+
+    std::cout << "--- 基準測試結束 ---" << std::endl;
+
+    return 0;
+}
